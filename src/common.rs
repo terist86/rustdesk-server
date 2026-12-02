@@ -18,10 +18,11 @@ pub(crate) fn get_expired_time() -> Instant {
         .unwrap_or(now)
 }
 
-/// Secondary log writer that keeps an append-only, never-rotated copy of
-/// WARN-and-above log lines, so errors and alerts survive the 7-file
-/// rotation of the regular log. Raise the level check to `Error` only if
-/// warnings should stay in the regular log only.
+/// Secondary log writer that keeps a copy of WARN-and-above log lines, so
+/// errors and alerts survive the daily rotation of the regular log. The copy
+/// is rotated by size only, so it keeps a long history but stays bounded.
+/// Raise the level check to `Error` only if warnings should stay in the
+/// regular log only.
 struct ErrorLevelWriter {
     inner: flexi_logger::writers::FileLogWriter,
 }
@@ -48,34 +49,87 @@ impl flexi_logger::writers::LogWriter for ErrorLevelWriter {
     }
 }
 
+/// Rotation and output settings of [`start_logger`].
+struct LogConfig {
+    dir: std::path::PathBuf,
+    /// Rotate `<name>_rCURRENT.log` when this period starts.
+    age: flexi_logger::Age,
+    /// Rotated `<name>_r<timestamp>.log` files to keep.
+    keep: usize,
+    /// Rotate `<name>_error_rCURRENT.log` above this size.
+    error_max_bytes: u64,
+    /// Rotated `<name>_error_r<number>.log` files to keep.
+    error_keep: usize,
+    /// Also write every log line to stdout (e.g. for `docker logs`).
+    to_stdout: bool,
+}
+
+/// `LOG_STDOUT=Y` (also `1`, `yes`, `true`) duplicates the log to stdout.
+fn log_stdout_enabled() -> bool {
+    matches!(
+        std::env::var("LOG_STDOUT")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "y" | "yes" | "1" | "true"
+    )
+}
+
 /// Write logs to a `logs` directory next to the executable, rotated daily
 /// with 7 files kept, so log retention no longer depends on the process
 /// launcher's stdout redirection (e.g. nssm or journald). WARN-and-above
-/// lines are additionally kept in a permanent `<name>_error.log`.
+/// lines are additionally kept in `<name>_error_rCURRENT.log`, rotated at
+/// 10 MiB with 10 old files kept. With `LOG_STDOUT=Y` every line is also
+/// written to stdout, which the docker image enables for `docker logs`.
 /// The returned handle must be kept alive for the process lifetime;
 /// dropping it shuts the logger down.
 #[allow(dead_code)]
 pub fn setup_logger(name: &str) -> ResultType<flexi_logger::LoggerHandle> {
-    let log_dir = std::env::current_exe()?
+    let dir = std::env::current_exe()?
         .parent()
         .map(|d| d.to_path_buf())
         .unwrap_or_default()
         .join("logs");
-    std::fs::create_dir_all(&log_dir)?;
+    start_logger(
+        name,
+        LogConfig {
+            dir,
+            age: flexi_logger::Age::Day,
+            keep: 7,
+            error_max_bytes: 10 * 1024 * 1024,
+            error_keep: 10,
+            to_stdout: log_stdout_enabled(),
+        },
+    )
+}
+
+fn start_logger(name: &str, cfg: LogConfig) -> ResultType<flexi_logger::LoggerHandle> {
+    std::fs::create_dir_all(&cfg.dir)?;
     let error_writer = flexi_logger::writers::FileLogWriter::builder(
-            flexi_logger::FileSpec::default()
-                .directory(log_dir.clone())
-                .basename(format!("{name}_error"))
-                .suffix("log")
-                .suppress_timestamp(),
-        )
-        .format(flexi_logger::opt_format)
-        .append()
-        .try_build()?;
-    let _logger = flexi_logger::Logger::try_with_env_or_str("info")?
+        flexi_logger::FileSpec::default()
+            .directory(cfg.dir.clone())
+            .basename(format!("{name}_error"))
+            .suffix("log"),
+    )
+    .format(flexi_logger::opt_format)
+    .append()
+    .rotate(
+        flexi_logger::Criterion::Size(cfg.error_max_bytes),
+        flexi_logger::Naming::Numbers,
+        flexi_logger::Cleanup::KeepLogFiles(cfg.error_keep),
+    )
+    .cleanup_in_background_thread(false)
+    .try_build()?;
+    let duplicate = if cfg.to_stdout {
+        flexi_logger::Duplicate::All
+    } else {
+        flexi_logger::Duplicate::None
+    };
+    let logger = flexi_logger::Logger::try_with_env_or_str("info")?
         .log_to_file_and_writer(
             flexi_logger::FileSpec::default()
-                .directory(log_dir)
+                .directory(cfg.dir)
                 .basename(name.to_owned())
                 .suffix("log"),
             Box::new(ErrorLevelWriter {
@@ -83,43 +137,90 @@ pub fn setup_logger(name: &str) -> ResultType<flexi_logger::LoggerHandle> {
             }),
         )
         .rotate(
-            flexi_logger::Criterion::Age(flexi_logger::Age::Day),
+            flexi_logger::Criterion::Age(cfg.age),
             flexi_logger::Naming::Timestamps,
-            flexi_logger::Cleanup::KeepLogFiles(7),
+            flexi_logger::Cleanup::KeepLogFiles(cfg.keep),
         )
+        .cleanup_in_background_thread(false)
+        .duplicate_to_stdout(duplicate)
         .format(flexi_logger::opt_format)
         .write_mode(flexi_logger::WriteMode::BufferAndFlush)
         .start()?;
-    Ok(_logger)
+    Ok(logger)
 }
 
 #[cfg(test)]
 mod logger_tests {
     use hbb_common::log;
 
+    fn files_with_prefix(dir: &std::path::Path, prefix: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(prefix))
+            .collect();
+        v.sort();
+        v
+    }
+
+    // The global logger can be installed only once per process, so routing,
+    // rotation and cleanup are all checked in this single test.
     #[test]
-    fn setup_logger_routes_warnings_to_error_file() {
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("logs");
+    fn logger_routes_warnings_and_rotates() {
+        let dir = std::env::temp_dir().join(format!("hbbs-logtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         {
             // Dropping the handle at scope end flushes and closes the files.
-            let _handle = super::setup_logger("logtest").unwrap();
+            let _handle = super::start_logger(
+                "logtest",
+                super::LogConfig {
+                    dir: dir.clone(),
+                    age: flexi_logger::Age::Second,
+                    keep: 2,
+                    error_max_bytes: 300,
+                    error_keep: 2,
+                    to_stdout: false,
+                },
+            )
+            .unwrap();
             log::error!("ERROR_MARKER_123");
             log::warn!("WARN_MARKER_456");
             log::info!("INFO_MARKER_789");
+            // Each second starts a new main log file, and each warning pushes
+            // the error log over its 300 byte limit.
+            for i in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                log::warn!("ROTATE_MARKER_{i} {}", "x".repeat(200));
+            }
+            log::info!("LAST_MARKER");
         }
-        let err_log = std::fs::read_to_string(dir.join("logtest_error.log")).unwrap();
-        assert!(err_log.contains("ERROR_MARKER_123"));
-        assert!(err_log.contains("WARN_MARKER_456"));
-        assert!(!err_log.contains("INFO_MARKER_789"));
+        let main_files = files_with_prefix(&dir, "logtest_r");
+        let err_files = files_with_prefix(&dir, "logtest_error_r");
+        eprintln!("main log files: {main_files:?}");
+        eprintln!("error log files: {err_files:?}");
+
+        // rCURRENT plus at most `keep` rotated files, so the size stays bounded.
+        assert!(main_files.contains(&"logtest_rCURRENT.log".to_owned()));
+        assert!(main_files.len() >= 2, "main log did not rotate");
+        assert!(main_files.len() <= 3, "old main logs were not cleaned up");
+        assert!(err_files.contains(&"logtest_error_rCURRENT.log".to_owned()));
+        assert!(err_files.len() >= 2, "error log did not rotate");
+        assert!(err_files.len() <= 3, "old error logs were not cleaned up");
+
         let main_log = std::fs::read_to_string(dir.join("logtest_rCURRENT.log")).unwrap();
-        assert!(main_log.contains("ERROR_MARKER_123"));
-        assert!(main_log.contains("WARN_MARKER_456"));
-        assert!(main_log.contains("INFO_MARKER_789"));
+        assert!(main_log.contains("LAST_MARKER"));
+        let err_log = std::fs::read_to_string(dir.join("logtest_error_rCURRENT.log")).unwrap();
+        assert!(err_log.contains("ROTATE_MARKER_4"));
+        assert!(!err_log.contains("LAST_MARKER"), "INFO must not reach the error log");
+
+        // The first lines went to the oldest files, which cleanup removed;
+        // check routing on everything still present.
+        let all_err: String = err_files
+            .iter()
+            .map(|f| std::fs::read_to_string(dir.join(f)).unwrap())
+            .collect();
+        assert!(!all_err.contains("INFO_MARKER_789"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

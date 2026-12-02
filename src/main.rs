@@ -20,7 +20,8 @@ fn main() -> ResultType<()> {
         , --mask=[MASK] 'Determine if the connection comes from LAN, e.g. 192.168.0.0/16'
         -k, --key=[KEY] 'Only allow the client with the same key'
         , --must-login=[Y|N] 'Only allow the client with login'
-        -a, --api-addr=[URL] 'Sets the address of the api server, default http://127.0.0.1:21114'",
+        -a, --api-addr=[URL] 'Sets the address of the api server, default http://127.0.0.1:21114'
+        , --ip2region-xdb=[FILE] 'Sets the ip2region IPv4 xdb used to pick relays by ISP, env IP2REGION_XDB, default ./ip2region_v4.xdb'",
     );
     init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
