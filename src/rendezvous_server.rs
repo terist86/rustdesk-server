@@ -48,7 +48,6 @@ use std::{
 };
 
 use chrono::{Local, Timelike};
-use ip2region::{CachePolicy, Searcher};
 use once_cell::sync::Lazy;
 
 #[derive(Clone, Debug)]
@@ -292,7 +291,8 @@ pub struct RendezvousServer {
     inner: Arc<Inner>,
     conn_map: Arc<RwLock<HashMap<SocketAddr, Arc<Mutex<(Sink, String)>>>>>,
     id_ips: Arc<Mutex<HashMap<String, IpStats>>>,
-    ipv4_searcher: Arc<Searcher>,
+    /// `None` when the ip2region xdb is missing or invalid (GeoIP disabled).
+    ipv4_db: Option<Arc<crate::geoip::Ipv4Db>>,
 }
 
 enum LoopFailure {
@@ -354,7 +354,7 @@ impl RendezvousServer {
             }),
             conn_map: Arc::new(RwLock::new(HashMap::new())),
             id_ips: Arc::new(Mutex::new(HashMap::new())),
-            ipv4_searcher: Arc::new(Searcher::new("./ip2region_v4.xdb".to_owned(), CachePolicy::FullMemory).unwrap()),
+            ipv4_db: crate::geoip::load_ipv4_db(&crate::geoip::xdb_path()).map(Arc::new),
         };
         log::info!("mask: {:?}", rs.inner.mask);
         log::info!("local-ip: {:?}", rs.inner.local_ip);
@@ -1471,8 +1471,10 @@ impl RendezvousServer {
     }
 
     fn query_ip(&self, addr: IpAddr) -> String {
-        let ip = addr.to_string();
-        let record = self.ipv4_searcher.search(ip.as_str()).unwrap_or_default();
+        let (Some(db), IpAddr::V4(ip)) = (self.ipv4_db.as_ref(), addr) else {
+            return String::new();
+        };
+        let record = db.search(ip);
 
         let parts: Vec<&str> = record.split('|').collect();
         let country = parts.get(0).unwrap_or(&"").trim();

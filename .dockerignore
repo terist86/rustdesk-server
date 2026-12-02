@@ -1,0 +1,14 @@
+# Build context for docker-classic/Dockerfile.source (built from the repo root).
+# Keep secrets, local databases, keys and build output out of the image context.
+.git
+target/
+**/target/
+.env
+*.sqlite3*
+test.*
+id_ed25519*
+logs/
+.vscode
+.idea
+debian-build
+ui/

@@ -1,0 +1,46 @@
+# Classic hbbs/hbbr image built from source, drop-in for rustdesk/rustdesk-server:
+# binaries in /usr/bin, WORKDIR /root, no entrypoint (pass `hbbs ...` / `hbbr ...`).
+#
+#   docker build -f docker-classic/Dockerfile.source -t rustdesk-server .
+#
+# The build context is the repo root, see /.dockerignore. libs/hbb_common is a
+# git submodule and must be checked out.
+
+FROM docker.io/library/rust:1-bookworm AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends pkg-config libssl-dev libsodium-dev sqlite3 \
+ && rm -rf /var/lib/apt/lists/*
+ENV SODIUM_USE_PKG_CONFIG=1 \
+    DATABASE_URL=sqlite:///build/schema.sqlite3
+WORKDIR /src
+COPY . .
+# sqlx query macros check SQL against a database at compile time. .env and
+# db_v2.sqlite3 stay out of the context (see .dockerignore), so build an empty
+# one from the schema in Database::create_tables.
+RUN mkdir -p /build \
+ && awk '/create table if not exists peer/{p=1} p && /^ *"$/{exit} p' src/database.rs \
+    | sqlite3 /build/schema.sqlite3 \
+ && sqlite3 /build/schema.sqlite3 .tables | grep -qw peer
+RUN test -f libs/hbb_common/Cargo.toml \
+ || { echo "libs/hbb_common is empty: run git submodule update --init" >&2; exit 1; }
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --release --locked --bin hbbs --bin hbbr --bin rustdesk-utils \
+ && mkdir -p /out/bin /out/share \
+ && cp target/release/hbbs target/release/hbbr target/release/rustdesk-utils /out/bin/ \
+ # GeoIP database from the same ip2region commit as the crate in Cargo.lock
+ && rev=$(grep -o 'ip2region.git?branch=master#[0-9a-f]*' Cargo.lock | head -1 | cut -d'#' -f2 | cut -c1-7) \
+ && cp /usr/local/cargo/git/checkouts/ip2region-*/"$rev"/data/ip2region_v4.xdb /out/share/
+
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libsodium23 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/bin/ /usr/bin/
+# Outside /root, which is usually a volume holding the keys and database.
+COPY --from=build /out/share/ip2region_v4.xdb /usr/share/rustdesk/ip2region_v4.xdb
+ENV IP2REGION_XDB=/usr/share/rustdesk/ip2region_v4.xdb \
+    LOG_STDOUT=Y
+EXPOSE 21115 21116 21116/udp 21117 21118 21119
+WORKDIR /root
