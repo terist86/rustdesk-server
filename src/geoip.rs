@@ -5,7 +5,7 @@
 //! so loading returns `None` (with a warning) instead of panicking.
 
 use hbb_common::log;
-use ip2region::{CachePolicy, Searcher};
+use std::net::Ipv4Addr;
 
 /// Path used when neither `--ip2region-xdb` nor `IP2REGION_XDB` is set.
 pub const DEFAULT_XDB_PATH: &str = "./ip2region_v4.xdb";
@@ -31,12 +31,70 @@ pub fn xdb_path() -> String {
     }
 }
 
-/// Load the IPv4 searcher, or `None` when the file is missing or invalid.
-pub fn load_ipv4_searcher(path: &str) -> Option<Searcher> {
-    match try_load(path) {
-        Ok(searcher) => {
+/// In-memory ip2region v4 database. The file is read once; lookups run on
+/// that validated snapshot, so replacing the file on disk later (or while
+/// hbbs starts) cannot affect them. Lookups are bounds-checked as well, so
+/// even a validator gap degrades to an empty result instead of a panic
+/// (the release profile uses `panic = 'abort'`).
+pub struct Ipv4Db {
+    data: Vec<u8>,
+}
+
+impl Ipv4Db {
+    fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+        validate_v4_xdb(&data)?;
+        Ok(Self { data })
+    }
+
+    /// Region string such as `中国|0|北京|北京市|电信`, empty when unknown.
+    pub fn search(&self, ip: Ipv4Addr) -> String {
+        self.lookup(u32::from(ip)).unwrap_or_default()
+    }
+
+    /// Same algorithm as `ip2region::Searcher::search`: the vector index
+    /// entry of the /16 block gives the segment range, then binary search.
+    fn lookup(&self, ip: u32) -> Option<String> {
+        let entry = HEADER_LEN + (ip >> 16) as usize * 8;
+        let start = self.u32_at(entry)?;
+        let end = self.u32_at(entry + 4)?;
+        let (mut left, mut right) = (0usize, end.checked_sub(start)? / V4_SEGMENT_LEN);
+        while left <= right {
+            let mid = (left + right) / 2;
+            let seg = start + mid * V4_SEGMENT_LEN;
+            if ip < self.u32_at(seg)? as u32 {
+                right = mid.checked_sub(1)?;
+            } else if ip > self.u32_at(seg + 4)? as u32 {
+                left = mid + 1;
+            } else {
+                let len = self.u16_at(seg + 8)?;
+                let off = self.u32_at(seg + 10)?;
+                let bytes = self.data.get(off..off.checked_add(len)?)?;
+                return String::from_utf8(bytes.to_vec()).ok();
+            }
+        }
+        None
+    }
+
+    fn u16_at(&self, o: usize) -> Option<usize> {
+        let b = self.data.get(o..o.checked_add(2)?)?;
+        Some(u16::from_le_bytes([b[0], b[1]]) as usize)
+    }
+
+    fn u32_at(&self, o: usize) -> Option<usize> {
+        let b = self.data.get(o..o.checked_add(4)?)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    }
+}
+
+/// Load the IPv4 database, or `None` when the file is missing or invalid.
+pub fn load_ipv4_db(path: &str) -> Option<Ipv4Db> {
+    match std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(Ipv4Db::from_bytes)
+    {
+        Ok(db) => {
             log::info!("GeoIP: loaded {}", path);
-            Some(searcher)
+            Some(db)
         }
         Err(e) => {
             log::warn!("GeoIP disabled, cannot use {}: {}", path, e);
@@ -45,22 +103,9 @@ pub fn load_ipv4_searcher(path: &str) -> Option<Searcher> {
     }
 }
 
-fn try_load(path: &str) -> Result<Searcher, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    validate_v4_xdb(&data)?;
-    let searcher =
-        Searcher::new(path.to_owned(), CachePolicy::FullMemory).map_err(|e| e.to_string())?;
-    // Fill the in-memory cache now, so a file replaced later on disk does not
-    // change what was validated above.
-    searcher
-        .search("1.1.1.1")
-        .map_err(|e| format!("test lookup failed: {e}"))?;
-    Ok(searcher)
-}
-
-/// Structural check of an ip2region v4 file. `Searcher::search` slices its
-/// buffers without bounds checks, and the release profile uses
-/// `panic = 'abort'`, so every offset it can reach is verified here.
+/// Structural check of an ip2region v4 file, so a broken file is reported
+/// (and GeoIP disabled) at startup instead of yielding empty lookups later.
+/// Every offset a lookup can reach is verified.
 fn validate_v4_xdb(data: &[u8]) -> Result<(), String> {
     let index_start = HEADER_LEN + VECTOR_INDEX_LEN;
     if data.len() < index_start {
@@ -147,27 +192,27 @@ mod tests {
 
     #[test]
     fn missing_file_disables_geoip() {
-        assert!(load_ipv4_searcher("/nonexistent/dir/ip2region_v4.xdb").is_none());
+        assert!(load_ipv4_db("/nonexistent/dir/ip2region_v4.xdb").is_none());
     }
 
     #[test]
     fn garbage_file_disables_geoip() {
-        assert!(load_ipv4_searcher(&tmp_file("garbage.xdb", b"not an xdb")).is_none());
-        assert!(load_ipv4_searcher(&tmp_file("zeros.xdb", &vec![0u8; 600_000])).is_none());
+        assert!(load_ipv4_db(&tmp_file("garbage.xdb", b"not an xdb")).is_none());
+        assert!(load_ipv4_db(&tmp_file("zeros.xdb", &vec![0u8; 600_000])).is_none());
     }
 
     #[test]
     fn truncated_file_disables_geoip() {
         let mut data = sample_xdb("CN|0|Beijing|ChinaTelecom");
         data.truncate(data.len() - 5);
-        assert!(load_ipv4_searcher(&tmp_file("truncated.xdb", &data)).is_none());
+        assert!(load_ipv4_db(&tmp_file("truncated.xdb", &data)).is_none());
     }
 
     #[test]
     fn ipv6_file_is_rejected() {
         let mut data = sample_xdb("x");
         data[16..18].copy_from_slice(&6u16.to_le_bytes());
-        assert!(load_ipv4_searcher(&tmp_file("v6.xdb", &data)).is_none());
+        assert!(load_ipv4_db(&tmp_file("v6.xdb", &data)).is_none());
     }
 
     #[test]
@@ -177,7 +222,7 @@ mod tests {
         let mut data = sample_xdb("x");
         let seg = HEADER_LEN + VECTOR_INDEX_LEN;
         data[seg + 4..seg + 8].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
-        assert!(load_ipv4_searcher(&tmp_file("uncovered.xdb", &data)).is_none());
+        assert!(load_ipv4_db(&tmp_file("uncovered.xdb", &data)).is_none());
     }
 
     /// The real database from the ip2region git dependency, when cargo has it.
@@ -196,24 +241,65 @@ mod tests {
     }
 
     #[test]
-    fn real_ip2region_file_is_accepted() {
+    fn real_ip2region_file_matches_reference_searcher() {
         let Some(path) = real_xdb() else {
             eprintln!("ip2region_v4.xdb not found in cargo git checkouts, skipping");
             return;
         };
-        let searcher = load_ipv4_searcher(&path.to_string_lossy()).expect("real xdb must load");
-        assert!(!searcher.search("1.1.1.1").unwrap().is_empty());
-        // Both edges of every /16 block, including the last one.
+        let path = path.to_string_lossy().into_owned();
+        let db = load_ipv4_db(&path).expect("real xdb must load");
+        let reference =
+            ip2region::Searcher::new(path, ip2region::CachePolicy::FullMemory).unwrap();
+        assert!(!db.search(Ipv4Addr::new(1, 1, 1, 1)).is_empty());
+        // Both edges and the middle of every /16 block, including the last one.
         for block in 0u32..=0xffff {
-            searcher.search(block << 16).unwrap();
-            searcher.search((block << 16) | 0xffff).unwrap();
+            for ip in [block << 16, (block << 16) | 0x8001, (block << 16) | 0xffff] {
+                assert_eq!(
+                    db.search(Ipv4Addr::from(ip)),
+                    reference.search(ip).unwrap(),
+                    "mismatch for {}",
+                    Ipv4Addr::from(ip)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_the_file_after_load_does_not_affect_lookups() {
+        let path = tmp_file("replaced.xdb", &sample_xdb("CN|0|Beijing|ChinaTelecom"));
+        let db = load_ipv4_db(&path).unwrap();
+        std::fs::write(&path, b"truncated").unwrap();
+        assert_eq!(db.search(Ipv4Addr::new(8, 8, 8, 8)), "CN|0|Beijing|ChinaTelecom");
+    }
+
+    #[test]
+    fn lookup_on_unvalidated_bytes_never_panics() {
+        // Bypass validation: lookups alone must stay in bounds.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut corrupt = sample_xdb("x");
+        for _ in 0..2000 {
+            let i = next() as usize % corrupt.len();
+            corrupt[i] = next() as u8;
+        }
+        for data in [Vec::new(), vec![0xffu8; 1000], sample_xdb("x")[..500_000].to_vec(), corrupt] {
+            let db = Ipv4Db { data };
+            for _ in 0..2000 {
+                db.search(Ipv4Addr::from(next() as u32));
+            }
+            db.search(Ipv4Addr::new(255, 255, 255, 255));
         }
     }
 
     #[test]
     fn valid_file_is_used() {
         let path = tmp_file("valid.xdb", &sample_xdb("CN|0|Beijing|ChinaTelecom"));
-        let searcher = load_ipv4_searcher(&path).expect("valid xdb must load");
-        assert_eq!(searcher.search("8.8.8.8").unwrap(), "CN|0|Beijing|ChinaTelecom");
+        let db = load_ipv4_db(&path).expect("valid xdb must load");
+        assert_eq!(db.search(Ipv4Addr::new(8, 8, 8, 8)), "CN|0|Beijing|ChinaTelecom");
     }
 }
