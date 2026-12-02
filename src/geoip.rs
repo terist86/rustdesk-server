@@ -59,8 +59,9 @@ impl Ipv4Db {
         let end = self.u32_at(entry + 4)?;
         let (mut left, mut right) = (0usize, end.checked_sub(start)? / V4_SEGMENT_LEN);
         while left <= right {
-            let mid = (left + right) / 2;
-            let seg = start + mid * V4_SEGMENT_LEN;
+            let mid = left + (right - left) / 2;
+            // Checked so a corrupt index cannot overflow on 32-bit targets.
+            let seg = mid.checked_mul(V4_SEGMENT_LEN)?.checked_add(start)?;
             if ip < self.u32_at(seg)? as u32 {
                 right = mid.checked_sub(1)?;
             } else if ip > self.u32_at(seg + 4)? as u32 {
